@@ -1,0 +1,161 @@
+import argparse
+import sys
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# Importa todas las funciones del módulo donde están definidas
+# (asumiendo que este código está en el mismo archivo o se importa adecuadamente)
+
+# =============================================================================
+# Funciones auxiliares para el script principal
+# =============================================================================
+def parse_date(date_str: str):
+    """Convierte 'YYYY-MM' a tupla (año, mes)."""
+    try:
+        year, month = map(int, date_str.split('-'))
+        return year, month
+    except:
+        raise argparse.ArgumentTypeError(f"Formato de fecha inválido: {date_str}. Use YYYY-MM")
+
+def process_serial(urls, desc="Procesando archivos"):
+    """Procesa una lista de URLs en serie."""
+    output_files = []
+    for url in tqdm(urls, desc=desc):
+        try:
+            path = download_file(url)
+            cpt_file = netcdf2cpt(path)
+            output_files.append(cpt_file)
+        except Exception as e:
+            print(f"Error procesando {url}: {e}")
+    return output_files
+
+def process_parallel(urls, max_workers=4, desc="Procesando archivos"):
+    """Procesa una lista de URLs en paralelo usando ThreadPoolExecutor."""
+    output_files = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_url = {executor.submit(parallel_function, url): url for url in urls}
+        for future in tqdm(as_completed(future_to_url), total=len(urls), desc=desc):
+            url = future_to_url[future]
+            try:
+                cpt_file = future.result()
+                output_files.append(cpt_file)
+            except Exception as e:
+                print(f"Error procesando {url}: {e}")
+    return output_files
+
+# =============================================================================
+# Bloque principal con menú / argumentos
+# =============================================================================
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Generador de compilados CPT para ERSST v5")
+    parser.add_argument("--modo", choices=["mensual", "trimestral"], default="mensual",
+                        help="Tipo de compilado a generar (default: mensual)")
+    parser.add_argument("--workers", type=int, default=4,
+                        help="Número de hilos para descarga paralela. 0 = procesamiento en serie (default: 4)")
+    parser.add_argument("--inicio", type=parse_date, default=(1854, 1),
+                        help="Fecha de inicio en formato YYYY-MM (default: 1854-01)")
+    parser.add_argument("--fin", type=parse_date, default=(2026, 3),
+                        help="Fecha de fin en formato YYYY-MM (default: 2026-03)")
+    parser.add_argument("--window", type=int, default=3,
+                        help="Tamaño de ventana para media móvil trimestral (default: 3)")
+
+    # Detect if actual user-provided arguments are present in sys.argv
+    # In Colab, sys.argv often contains kernel-specific arguments like '-f' followed by a JSON path.
+    # We want to ignore these and only parse actual user arguments.
+    user_provided_args = [arg for arg in sys.argv[1:] if arg.startswith('--')]
+
+    if user_provided_args:
+        # If user explicitly provided arguments, parse them
+        args = parser.parse_args(user_provided_args)
+    else:
+        # If no user-provided arguments (or only kernel args), parse an empty list
+        # to get default values, and then show the interactive menu.
+        args = parser.parse_args([])
+
+        print("=== Generador de Compilados CPT para ERSST v5 ===\n")
+        print("Seleccione el tipo de compilado:")
+        print("  1. Mensual")
+        print("  2. Media Móvil Trimestral")
+        choice = input("Opción (1/2): ").strip()
+        if choice == "2":
+            args.modo = "trimestral"
+        else:
+            args.modo = "mensual"
+
+        workers_input = input("Número de hilos para descarga (0 = serie, Enter = 4): ").strip()
+        if workers_input:
+            args.workers = int(workers_input)
+        else:
+            args.workers = 4
+
+        inicio_str = input("Fecha de inicio (YYYY-MM, Enter = 1854-01): ").strip()
+        if inicio_str:
+            args.inicio = parse_date(inicio_str)
+        else:
+            args.inicio = (1854, 1)
+
+        fin_str = input("Fecha de fin (YYYY-MM, Enter = 2026-03): ").strip()
+        if fin_str:
+            args.fin = parse_date(fin_str)
+        else:
+            args.fin = (2026, 3)
+
+        if args.modo == "trimestral":
+            window_str = input("Ventana móvil en meses (Enter = 3): ").strip()
+            if window_str:
+                args.window = int(window_str)
+
+    print("\n=== Configuración ===")
+    print(f"Modo: {args.modo}")
+    print(f"Procesamiento: {'Paralelo' if args.workers > 0 else 'Serie'}")
+    if args.workers > 0:
+        print(f"Hilos: {args.workers}")
+    print(f"Rango de fechas: {args.inicio[0]}-{args.inicio[1]:02d} a {args.fin[0]}-{args.fin[1]:02d}")
+    if args.modo == "trimestral":
+        print(f"Ventana móvil: {args.window} meses")
+    print("========================\n")
+
+    # 1. Obtener URLs
+    print("Obteniendo lista de URLs...")
+    urls = get_list_of_urls(
+        ano_inicio=args.inicio[0],
+        mes_inicio=args.inicio[1],
+        ano_fin=args.fin[0],
+        mes_fin=args.fin[1]
+    )
+    print(f"Total de archivos encontrados: {len(urls)}")
+
+    # 2. Descargar y convertir a CPT
+    if args.workers > 0:
+        cpt_paths = process_parallel(urls, max_workers=args.workers)
+    else:
+        cpt_paths = process_serial(urls)
+
+    # Filtrar posibles None por errores
+    cpt_paths = [p for p in cpt_paths if p is not None]
+    print(f"\nArchivos CPT generados: {len(cpt_paths)}")
+
+    if not cpt_paths:
+        print("No se generaron archivos CPT. Saliendo.")
+        sys.exit(1)
+
+    # 3. Agrupar por mes (si es necesario)
+    if args.modo == "mensual":
+        print("\nAgrupando archivos por mes...")
+        grupos = group_files_by_month(cpt_paths)
+
+        # 4. Generar compilados mensuales
+        print("\nGenerando compilados mensuales...")
+        for mes, files in grupos.items():
+            if files:
+                integrated = integrate_monthly_files(files)
+                print(f"  Mes {mes}: {integrated}")
+
+    elif args.modo == "trimestral":
+        print("\nGenerando compilado de media móvil trimestral...")
+        # Ordenar todos los CPT cronológicamente
+        cpt_paths_sorted = sorted(cpt_paths, key=lambda p: extract_date_from_cpt_path(p))
+        integrated = integrate_trimestral_moving_average(cpt_paths_sorted, window=args.window)
+        print(f"Archivo trimestral generado: {integrated}")
+
+    print("\n¡Proceso completado!")
