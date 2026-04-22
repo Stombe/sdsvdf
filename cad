@@ -1,0 +1,319 @@
+import requests
+from bs4 import BeautifulSoup
+from typing import List, Tuple
+from tqdm import tqdm
+import xarray as xr
+import os
+import re
+import numpy as np
+from collections import defaultdict
+
+# -------------------------------------------------------------------
+# 1. Obtención de URLs
+# -------------------------------------------------------------------
+def get_list_of_urls(
+    ano_inicio: int, mes_inicio: int,
+    ano_fin: int, mes_fin: int,
+    url_base: str = "https://www.ncei.noaa.gov/pub/data/cmb/ersst/v5/netcdf/"
+) -> List[str]:
+    """
+    Obtiene los enlaces de los archivos ERSST v5 para un rango de fechas.
+    """
+    try:
+        respuesta = requests.get(url_base, timeout=10)
+        respuesta.raise_for_status()
+    except requests.exceptions.RequestException as e:
+        raise Exception(f"Error al obtener el índice: {e}")
+
+    soup = BeautifulSoup(respuesta.text, 'html.parser')
+    enlaces = []
+    for link in soup.find_all('a'):
+        href = link.get('href')
+        if href and href.endswith('.nc') and href.startswith('ersst.v5.'):
+            enlaces.append(href)
+
+    def extraer_fecha(nombre_archivo: str) -> Tuple[int, int]:
+        parte_fecha = nombre_archivo.replace('ersst.v5.', '').replace('.nc', '')
+        ano = int(parte_fecha[:4])
+        mes = int(parte_fecha[4:6])
+        return ano, mes
+
+    fecha_inicio = (ano_inicio, mes_inicio)
+    fecha_fin = (ano_fin, mes_fin)
+
+    enlaces_filtrados = []
+    for archivo in enlaces:
+        try:
+            ano_archivo, mes_archivo = extraer_fecha(archivo)
+            fecha_archivo = (ano_archivo, mes_archivo)
+            if fecha_inicio <= fecha_archivo <= fecha_fin:
+                url_completa = url_base + archivo
+                enlaces_filtrados.append(url_completa)
+        except (ValueError, IndexError):
+            continue
+
+    return enlaces_filtrados
+
+# -------------------------------------------------------------------
+# 2. Conversión de NetCDF a CPT
+# -------------------------------------------------------------------
+def netcdf2cpt(path: str) -> str:
+    output_filename = path.replace('.nc', '_cpt.tsv')
+    if os.path.exists(output_filename):
+        return output_filename
+    """Convierte un archivo NetCDF mensual de ERSST a formato CPT (tsv)."""
+    with xr.open_dataset(path) as ds:
+        ds_subset = ds.sel(lat=slice(-30, 30), lon=slice(180, 340))
+        sst_data = ds_subset['sst'].squeeze()
+        latitudes = ds_subset['lat'].values
+        longitudes = ds_subset['lon'].values
+
+        nombre_archivo = os.path.basename(path)
+        match = re.search(r'(\d{4})(\d{2})', nombre_archivo)
+        if match:
+            year, month = match.group(1), match.group(2)
+            year_month = f"{year}-{month}"
+        else:
+            year_month = "YYYY-MM"
+
+        output_filename = path.replace('.nc', '_cpt.tsv')
+        with open(output_filename, 'w') as f:
+            f.write(f"cpt:field=sst, cpt:T={year_month}, cpt:nrow={len(latitudes)}, cpt:ncol={len(longitudes)}, cpt:row=Y, cpt:col=X, cpt:units=Celsius, cpt:missing=-999.0\n")
+            lon_str = "\t" + "\t".join([f"{lon:.2f}" for lon in longitudes])
+            f.write(lon_str + "\n")
+            for i, lat in enumerate(latitudes):
+                row_values = sst_data[i, :].fillna(-999.0).values
+                row_str = f"{lat:.2f}\t" + "\t".join([f"{val:.3f}" for val in row_values])
+                f.write(row_str + "\n")
+    return output_filename
+
+# -------------------------------------------------------------------
+# 3. Descarga y procesamiento paralelo
+# -------------------------------------------------------------------
+def download_file(url: str) -> str:
+    """Descarga un archivo y lo guarda en la carpeta 'data'."""
+    stagin_zone = 'data'
+    os.makedirs(stagin_zone, exist_ok=True)
+    filename = os.path.basename(url)
+    path = os.path.join(stagin_zone, filename)
+    if not os.path.exists(path):
+        response = requests.get(url)
+        response.raise_for_status()
+        with open(path, "xb") as f:
+            f.write(response.content)
+    return path
+
+def parallel_function(url: str) -> str:
+    """Descarga un NetCDF y lo convierte a CPT."""
+    path = download_file(url)
+    output_filename = netcdf2cpt(path)
+    return output_filename
+
+# -------------------------------------------------------------------
+# 4. Funciones auxiliares para fechas y agrupación
+# -------------------------------------------------------------------
+def extract_date_from_cpt_path(path: str) -> str:
+    """Extrae 'YYYY-MM' del nombre de un archivo CPT (formato: ..._cpt.tsv)."""
+    # Buscar patrón YYYYMM en el nombre
+    match = re.search(r'ersst\.v5\.(\d{4})(\d{2})', path)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}"
+    return "YYYY-MM"
+
+def extract_month_from_path(path: str) -> str:
+    """Extrae el mes 'MM' de la ruta del archivo CPT."""
+    date_str = extract_date_from_cpt_path(path)
+    return date_str.split('-')[1] if '-' in date_str else ""
+
+# -------------------------------------------------------------------
+# 5. Integración mensual (archivo compilado)
+# -------------------------------------------------------------------
+def integrate_monthly_files(paths: List[str], output_dir: str = "data") -> str:
+    """
+    Compila varios archivos CPT mensuales en uno solo,
+    ordenándolos cronológicamente y añadiendo el encabezado CPT.
+    """
+    if not paths:
+        raise ValueError("La lista de archivos está vacía.")
+
+    # Ordenar por fecha YYYYMM
+    paths_sorted = sorted(paths, key=lambda p: extract_date_from_cpt_path(p))
+
+    buffer = []
+    for path in tqdm(paths_sorted, desc="Leyendo archivos CPT mensuales"):
+        with open(path) as f:
+            buffer.extend(f.readlines())
+
+    # Nombres de meses en español
+    smonths = {
+        '01': "Enero", '02': "Febrero", '03': "Marzo", '04': "Abril",
+        '05': "Mayo", '06': "Junio", '07': "Julio", '08': "Agosto",
+        '09': "Septiembre", '10': "Octubre", '11': "Noviembre", '12': "Diciembre"
+    }
+
+    # Obtener año de inicio, fin y mes representativo
+    first_date = extract_date_from_cpt_path(paths_sorted[0])
+    last_date = extract_date_from_cpt_path(paths_sorted[-1])
+    ano_inicio = first_date.split('-')[0]
+    ano_fin = last_date.split('-')[0]
+    month_no = first_date.split('-')[1]
+    month_name = smonths.get(month_no, "Mes")
+
+    output_path = os.path.join(output_dir, f"1_CPT_SST_Mensual_{month_name}_{ano_inicio}_{ano_fin}.tsv")
+
+    with open(output_path, 'w') as f:
+        f.write("xmlns:cpt=http://iri.columbia.edu/CPT/v10/\n")
+        f.write("xmlns:cf=http://cf-pcmdi.llnl.gov/documents/cf-conventions/1.4/\n")
+        f.write("cpt:nfields=1\n")
+        f.writelines(buffer)
+
+    return output_path
+
+# -------------------------------------------------------------------
+# 6. Integración trimestral (media móvil de 3 meses)
+# -------------------------------------------------------------------
+def integrate_trimestral_moving_average(
+    paths: List[str],
+    output_dir: str = "data",
+    window: int = 3
+) -> str:
+    """
+    Calcula la media móvil trimestral a partir de archivos CPT mensuales
+    y genera un archivo CPT compilado con los trimestres.
+
+    Args:
+        paths: Lista de rutas a archivos CPT mensuales.
+        output_dir: Carpeta de salida.
+        window: Tamaño de la ventana móvil (por defecto 3 meses).
+
+    Returns:
+        Ruta del archivo CPT trimestral generado.
+
+    Nota:
+        - La media móvil se calcula para cada punto de grilla.
+        - Cada trimestre se etiqueta con el último mes del período
+          (ej. Ene-Feb-Mar → 'YYYY-03', promedio de Mar).
+        - Se requiere al menos `window` meses consecutivos.
+    """
+    if len(paths) < window:
+        raise ValueError(f"Se necesitan al menos {window} archivos para la media móvil.")
+
+    # Ordenar cronológicamente
+    paths_sorted = sorted(paths, key=lambda p: extract_date_from_cpt_path(p))
+
+    # -----------------------------------------------------------------
+    # 6.1 Leer todos los datos y metadatos de los archivos CPT
+    # -----------------------------------------------------------------
+    datos_mensuales = []       # Lista de arrays 2D (lat, lon)
+    fechas = []                # Lista de strings 'YYYY-MM'
+    latitudes = None
+    longitudes = None
+
+    for path in tqdm(paths_sorted, desc="Cargando datos para media móvil"):
+        with open(path) as f:
+            lines = f.readlines()
+
+        # La primera línea contiene metadatos: cpt:field=sst, cpt:T=..., cpt:nrow=..., cpt:ncol=...
+        header = lines[0].strip()
+        # Extraer T
+        t_match = re.search(r'cpt:T=(\d{4}-\d{2})', header)
+        if not t_match:
+            continue
+        fecha = t_match.group(1)
+        fechas.append(fecha)
+
+        # La segunda línea son longitudes (con un tabulador inicial)
+        if longitudes is None:
+            lon_line = lines[1].strip().split('\t')
+            # El primer elemento está vacío porque la línea empieza con \t
+            longitudes = np.array([float(x) for x in lon_line[1:]])
+
+        # Leer datos (líneas de latitudes)
+        data_matrix = []
+        lats = []
+        for line in lines[2:]:
+            parts = line.strip().split('\t')
+            lat_val = float(parts[0])
+            valores = [float(v) for v in parts[1:]]
+            lats.append(lat_val)
+            data_matrix.append(valores)
+        if latitudes is None:
+            latitudes = np.array(lats)
+        datos_mensuales.append(np.array(data_matrix))
+
+    # Convertir a array 3D: (tiempo, lat, lon)
+    datos_mensuales = np.array(datos_mensuales)  # shape (n_meses, n_lat, n_lon)
+    n_meses, n_lat, n_lon = datos_mensuales.shape
+
+    # -----------------------------------------------------------------
+    # 6.2 Calcular media móvil trimestral (ventana centrada al final)
+    # -----------------------------------------------------------------
+    # Usamos convolución con ventana uniforme. Para cada punto (lat,lon)
+    # aplicamos media móvil a lo largo del eje tiempo.
+    # Usamos np.convolve con 'valid' para obtener solo trimestres completos.
+    # La etiqueta será el último mes del trimestre.
+    kernel = np.ones(window) / window
+    trimestral_data = np.apply_along_axis(
+        lambda serie: np.convolve(serie, kernel, mode='valid'),
+        axis=0,
+        arr=datos_mensuales
+    )  # shape (n_trimestres, n_lat, n_lon)
+
+    n_trimestres = trimestral_data.shape[0]
+
+    # Las fechas de los trimestres (último mes de la ventana)
+    trimestres_fechas = []
+    for i in range(n_trimestres):
+        # El trimestre i corresponde a los meses i, i+1, i+2
+        # Tomamos la fecha del último mes: fechas[i+window-1]
+        trimestres_fechas.append(fechas[i + window - 1])
+
+    # -----------------------------------------------------------------
+    # 6.3 Escribir archivo CPT compilado trimestral
+    # -----------------------------------------------------------------
+    # Determinar rango de años y nombre de archivo
+    ano_inicio = trimestres_fechas[0].split('-')[0]
+    ano_fin = trimestres_fechas[-1].split('-')[0]
+    # Para el nombre usamos "Trimestral" y el rango de años
+    output_path = os.path.join(
+        output_dir,
+        f"1_CPT_SST_Trimestral_MediaMovil_{ano_inicio}_{ano_fin}.tsv"
+    )
+
+    with open(output_path, 'w') as f:
+        # Encabezado CPT similar al mensual
+        f.write("xmlns:cpt=http://iri.columbia.edu/CPT/v10/\n")
+        f.write("xmlns:cf=http://cf-pcmdi.llnl.gov/documents/cf-conventions/1.4/\n")
+        f.write("cpt:nfields=1\n")
+
+        # Escribir cada trimestre como un campo separado (cada uno con su cpt:T)
+        for t_idx, fecha in enumerate(trimestres_fechas):
+            # Cabecera del campo
+            f.write(
+                f"cpt:field=sst, cpt:T={fecha}, cpt:nrow={n_lat}, cpt:ncol={n_lon}, "
+                f"cpt:row=Y, cpt:col=X, cpt:units=Celsius, cpt:missing=-999.0\n"
+            )
+            # Fila de longitudes
+            lon_str = "\t" + "\t".join([f"{lon:.2f}" for lon in longitudes])
+            f.write(lon_str + "\n")
+            # Datos
+            for lat_idx, lat in enumerate(latitudes):
+                row_vals = trimestral_data[t_idx, lat_idx, :]
+                # Reemplazar NaN por -999.0
+                row_vals = np.where(np.isnan(row_vals), -999.0, row_vals)
+                row_str = f"{lat:.2f}\t" + "\t".join([f"{val:.3f}" for val in row_vals])
+                f.write(row_str + "\n")
+
+    return output_path
+
+# -------------------------------------------------------------------
+# 7. Función principal de agrupación y compilación
+# -------------------------------------------------------------------
+def group_files_by_month(paths: List[str]) -> dict:
+    """Agrupa rutas de archivos CPT por mes (01, 02, ..., 12)."""
+    grupos = defaultdict(list)
+    for p in paths:
+        mes = extract_month_from_path(p)
+        if mes:
+            grupos[mes].append(p)
+    return dict(grupos)
